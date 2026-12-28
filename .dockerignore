@@ -1,0 +1,16 @@
+.env
+.env.*
+state/
+secrets/
+.git
+__pycache__/
+*.pyc
+*.sqlite*
+*.pem
+*.key
+client_secret*.json
+token.json
+token.tmp
+execution_*.json
+*__execution_*.json
+*.zip

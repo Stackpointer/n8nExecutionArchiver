@@ -1,0 +1,148 @@
+# n8n Execution Archiver
+
+A lightweight, independent Python service that regularly archives n8n execution JSON files to Google Drive. It runs in its own Docker container and uses the public **read-only** n8n API. It does not execute or modify workflows, change n8n retention settings, or call any LLM.
+
+## Features
+
+- Scans the explicitly whitelisted workflows immediately on startup, then every 15 minutes by default.
+- Backfills retained executions, including successes, failures, crashes and cancellations. Running and waiting executions are picked up when they finish.
+- Lists metadata in pages of 250, with a configurable scan limit. Processes the backlog oldest first, in batches.
+- Fetches `GET /api/v1/executions/{id}?includeData=true` and preserves the **original JSON bytes**, including case-distinct keys; no reserialization or truncation.
+- Uses a persistent SQLite queue and local spool. If Google Drive is unavailable, downloaded files remain local and retry automatically. Files are only removed from the local spool after verification of the uploaded file's identity, size and MD5 checksum.
+- Uses pre-generated Drive file IDs persisted before upload and archive identity properties to prevent duplicate uploads on retries.
+- Organizes uploads into a private folder, with subfolders per workflow ID and UTC month. Does not automatically delete files on Drive or change their access permissions.
+
+## Quick start (Docker Desktop on Windows)
+
+Requirements: Docker Desktop with Docker Compose, an accessible self-hosted or cloud n8n instance, a dedicated n8n API key, and a Google account with the Drive API enabled via an OAuth Desktop client.
+
+1. Clone this repository and open its directory.
+2. Run `Setup.bat`. This creates local `.env`, `state/` and `secrets/` if missing.
+3. Edit **`.env`**: set `N8N_API_URL`, `N8N_API_KEY` and **`WORKFLOW_WHITELIST`**. The whitelist is mandatory; the service refuses to start without at least one eligible workflow.
+4. Configure Google OAuth as described below, put the downloaded Desktop OAuth client JSON at `secrets/client_secret.json`, and run `Setup.bat` again. Open the URL printed in the terminal in your browser and approve access.
+5. For a first test, use one workflow ID and set `BATCH_SIZE=1` in `.env`:
+   ```bash
+   docker compose run --rm archiver python /app/archiver.py --once
+   ```
+   Check the resulting file in Google Drive. The service will select the oldest retained execution for the whitelisted workflow.
+6. Set your complete whitelist and desired batch size, then run `Start.bat`.
+7. Use `Stop.bat` if you want to stop archiving without deleting the local queue or any Drive files.
+
+The container restarts automatically after Docker restarts, unless intentionally stopped. The Docker host must be powered on.
+
+### Linux / macOS or manual setup
+
+```bash
+cp .env.example .env
+mkdir -p secrets state
+# Edit .env and put the Desktop OAuth client JSON in secrets/client_secret.json.
+docker compose --profile setup build authorize
+docker compose --profile setup run --rm --service-ports authorize
+docker compose up -d --build archiver
+docker compose logs -f archiver
+```
+
+On Docker Desktop, `http://host.docker.internal:5678/api/v1` normally reaches n8n when its port is published on the host. On Linux, ensure the n8n port is reachable from the Docker network. If n8n is in another container, join its Docker network and set the service hostname in `.env`. For remote n8n, use its HTTPS URL. All URLs must refer to an instance you administer or are authorized to archive.
+
+### n8n API setup and workflow whitelist
+
+In n8n, open **Settings → n8n API**, create a dedicated API key and save it locally as `N8N_API_KEY` in `.env`. When your edition supports scoped keys, choose only execution read/list permissions (`execution:read` and `execution:list`). Never paste your API key into the repository or a public issue.
+
+To get a workflow ID, open that workflow in n8n and copy the ID from its editor URL (the part after `/workflow/`). Use IDs, not display names. For example, with entirely fictitious IDs:
+
+```dotenv
+N8N_API_URL=http://host.docker.internal:5678/api/v1
+N8N_API_KEY=
+WORKFLOW_WHITELIST=exampleWorkflowId123,exampleWorkflowId456
+EXCLUDE_WORKFLOW_IDS=
+```
+
+Only listed workflows are queried for execution metadata, downloaded or uploaded. `EXCLUDE_WORKFLOW_IDS` takes precedence. An empty whitelist is not an implicit wildcard. After changing the whitelist, recreate the container (e.g. `docker compose up -d --force-recreate archiver`) to apply the new configuration. Pending downloads and uploads of removed workflows are paused; their local state is retained and can resume if later whitelisted again. Already uploaded files are not deleted.
+
+### Google Drive OAuth (one-time setup)
+
+1. In a Google Cloud project you control, enable Google Drive API.
+2. Configure Google Auth Platform consent and create an OAuth Client ID of type **Desktop app**. When the app is in Testing, add your own Google account as a test user. External apps in Testing may receive refresh tokens that expire after seven days; choose the appropriate publishing configuration for your account or renew the authorization when needed.
+3. Download the Desktop client JSON into the local, ignored `secrets/client_secret.json`.
+4. Run Setup.bat (Windows) or `docker compose --profile setup run --rm --service-ports authorize`. It prints an OAuth URL. Open it in your browser on the same host, select the authorized Google account and approve the request; the callback is on localhost port 8765. The token is saved locally as `secrets/token.json`.
+5. The archiver uses only the `drive.file` scope, not full Drive access. It creates its own archive root in your My Drive; no separate folder creation or service account is required.
+
+If authorization expires or is revoked, stop the archiver, remove the old local token and repeat OAuth setup using the same account and client. Keep credentials out of Git and do not copy credentials from the n8n database.
+
+## Configuration
+
+All per-installation configuration lives in **`.env`**, created from the tracked **`.env.example`**. Real credentials belong in the ignored `.env` and `secrets/`; config values do not need code changes.
+
+| Variable | Example/default | Purpose |
+|---|---|---|
+| `N8N_API_URL` | `http://host.docker.internal:5678/api/v1` | n8n public API base URL |
+| `N8N_API_KEY` | Required, blank in example | Dedicated n8n API key (secret) |
+| `WORKFLOW_WHITELIST` | Required, blank in example | Comma-separated workflow IDs; no wildcard |
+| `EXCLUDE_WORKFLOW_IDS` | Empty | Comma-separated excluded IDs; overrides whitelist |
+| `ARCHIVE_NAMESPACE` | `n8n-local` | Stable instance identity; use a different namespace and state directory for a different/reset n8n instance |
+| `ARCHIVE_FOLDER_NAME` | `n8n Execution Archive` | Initial name of the private Drive archive root |
+| `POLL_SECONDS` | `900` | Frequency of metadata scans, at least 60 seconds |
+| `BATCH_SIZE` | `100` | Maximum downloads and uploads per processing pass |
+| `MAX_SCAN_PAGES` | `200` | Max pages of 250 entries per workflow scan; increase for larger backlogs |
+| `MAX_SPOOL_GIB` | `20` | Local pending-JSON limit, in GiB; choose based on free disk space |
+
+Advanced container paths are defined in Compose: the `state/` host directory maps to `/state`, and the `secrets/` directory maps to `/run/archiver-secrets`. The process reads optional `STATE_DIR` and `GOOGLE_TOKEN_FILE` environment overrides; the setup helper reads `GOOGLE_SECRETS_DIR`. If overriding these paths, update the corresponding volume mounts too.
+
+## Archive layout
+
+Examples use fictional workflows and execution IDs. UTC timestamps and workflow names are taken from the execution snapshot.
+
+```text
+n8n Execution Archive/
+  ExampleWorkflow [exampleWorkflowId123]/
+    2026-01/
+      ExampleWorkflow__2026-01-05_09-30-00__execution_100001.json
+  AnotherWorkflow [exampleWorkflowId456]/
+    2026-01/
+      AnotherWorkflow__2026-01-05_10-00-00__execution_100002.json
+```
+
+The stable workflow ID keeps its archive associated with the same workflow even if the workflow display name changes. The filename includes the display name and execution ID. Search the Drive archive by these names or IDs.
+
+## Operation
+
+```bash
+docker compose logs -f archiver
+docker compose exec archiver python /app/archiver.py --status
+docker compose stop archiver
+```
+
+The durable queue reports:
+- `pending`: discovered but not downloaded.
+- `downloaded`: local JSON is complete; upload still pending.
+- `uploaded`: file verified on Drive.
+- `missing`: n8n returned 404 when requesting the execution.
+
+Transient requests retry with backoff. If the Google account runs out of storage or authorization fails, downloaded files remain in the local spool. If the spool reaches its configured limit, further downloads wait for space. Keep the host powered on, monitor disk/Drive quota and preserve the local `state/` directory. Do not start multiple workers on the same state directory. Logs do not include execution payloads, tokens or API response bodies.
+
+The exporter can only archive data still retained and accessible via n8n's API. It cannot recover already-pruned execution data, data never saved by n8n, redacted data, or binary files externally stored and not embedded in the API JSON. Large JSON files may require additional processing by the consumer.
+
+### Security and privacy
+
+n8n executions can contain personal information, API credentials or confidential business data. Keep the archive private. Do not whitelist workflows that you are not entitled to archive. Review your n8n scopes, Google account, and the folder sharing settings before enabling periodic runs. The repository excludes `.env`, credential files, SQLite/spool data and exported execution JSONs; never force-add them. Rotate exposed credentials immediately.
+
+### Reviewing an execution in ChatGPT
+
+If ChatGPT has access to your Google Drive, you can ask for example:
+
+> Find the latest execution of ExampleWorkflow in n8n Execution Archive and compare it with the previous two. Identify failures, decisions and recommendations. If the file cannot be read in full, say what is missing.
+
+## Tests
+
+```bash
+python -m unittest -v test_archiver.py
+```
+
+The tests use mock sources and uploads to validate the allowlist, pagination, byte preservation, crash recovery, disk spool, duplicate prevention and checksum verification. The Docker build, real OAuth consent and API connectivity must be validated on the deployment host.
+
+## References
+
+- [n8n execution data management](https://docs.n8n.io/hosting/scaling/execution-data/)
+- [Google OAuth for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app)
+- [Google Drive API scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+- [Google Drive uploads](https://developers.google.com/drive/api/guides/manage-uploads)

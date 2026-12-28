@@ -1,0 +1,24 @@
+services:
+  archiver:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./state:/state
+      - ./secrets:/run/archiver-secrets:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  authorize:
+    build: .
+    profiles: ["setup"]
+    env_file: .env
+    command: ["python", "/app/authorize.py"]
+    volumes:
+      - ./secrets:/run/archiver-secrets
+    ports:
+      - "127.0.0.1:8765:8765"
