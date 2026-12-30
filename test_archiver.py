@@ -130,7 +130,7 @@ class CoreTests(unittest.TestCase):
         d=Drive.__new__(Drive); d.ns="test"
         row=self.row()
         good={"size":str(row["size"]),"md5Checksum":row["checksum"],"parents":["parent"],
-              "appProperties":{"archiveNamespace":"test","executionId":row["id"]}}
+              "appProperties":{"archiveNamespace":"test","executionId":row["id"],"workflowId":row["workflow_id"]}}
         d.verify(good,row,"parent")
         with self.assertRaises(ValueError):
             d.verify({**good,"md5Checksum":"bad"},row,"parent")
@@ -170,3 +170,4 @@ class CoreTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

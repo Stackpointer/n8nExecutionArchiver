@@ -1,4 +1,4 @@
-"""Read-only n8n execution exporter; preserve the exact API JSON bytes."""
+"""n8n execution exporter; exact API bytes and optional verified source cleanup."""
 from __future__ import annotations
 
 import hashlib
@@ -81,7 +81,40 @@ class Store:
         CREATE TABLE IF NOT EXISTS folders (key TEXT PRIMARY KEY, id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
+        # Legacy uploaded rows are deliberately ineligible for cleanup.
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(jobs)")}
+        for name, definition in {
+            "archive_complete": "INTEGER NOT NULL DEFAULT 0",
+            "source_stopped": "TEXT", "source_json_size": "INTEGER",
+            "drive_parent": "TEXT", "purge_state": "TEXT NOT NULL DEFAULT 'unverified'",
+            "purge_retry_at": "REAL NOT NULL DEFAULT 0", "purge_attempts": "INTEGER NOT NULL DEFAULT 0",
+            "purged_at": "REAL", "purge_reason": "TEXT",
+            "repair_size": "INTEGER", "repair_checksum": "TEXT"
+        }.items():
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
         self.db.commit()
+
+    def queue_purge(self, limit, allow, deny):
+        eligible = sorted(allow - deny)
+        if not eligible:
+            return []
+        marks = ",".join("?" for _ in eligible)
+        return list(self.db.execute("SELECT * FROM jobs WHERE status='uploaded' AND archive_complete=1 "
+                                    "AND purge_state IN ('eligible','deleting') AND purge_retry_at<=? "
+                                    f"AND workflow_id IN ({marks}) ORDER BY started,id LIMIT ?",
+                                    (now(), *eligible, limit)))
+
+    def request_repair(self, eid, allow, deny):
+        row = self.db.execute("SELECT * FROM jobs WHERE id=?", (eid,)).fetchone()
+        if not row or row["workflow_id"] not in allow - deny:
+            raise ValueError("Repair execution is not in this archive whitelist")
+        if row["status"] != "uploaded" or row["archive_complete"] or not row["drive_id"] or not row["checksum"]:
+            raise ValueError("Repair requires a legacy uploaded execution with verified identity")
+        if row["size"] is None or row["size"] > 5 * 1024 * 1024:
+            raise ValueError("Repair only supports small legacy truncated placeholders")
+        self.update(eid, status="pending", retry_at=0, attempts=0,
+                    repair_size=row["size"], repair_checksum=row["checksum"], reason="repair requested")
 
     def bind_instance(self, namespace: str):
         old = self.db.execute("SELECT value FROM settings WHERE key='namespace'").fetchone()
@@ -163,6 +196,20 @@ class N8n:
             raise RuntimeError(f"n8n HTTP {code}")
         return response
 
+    def metadata(self, eid):
+        with self.get("/executions/" + quote(eid, safe=""), params={"includeData": "false"}) as response:
+            return response.json()
+
+    def delete_execution(self, eid):
+        # Never delete by workflow, status or date. No redirect, no blind HTTP retry.
+        with self.session.delete(self.base + "/executions/" + quote(eid, safe=""),
+                                 timeout=(10, 180), allow_redirects=False) as response:
+            if response.status_code == 404:
+                return False
+            if response.status_code not in (200, 204):
+                raise RuntimeError(f"n8n HTTP {response.status_code}")
+            return True
+
     def pages(self, max_pages: int, workflow_id: str | None = None):
         cursor = None
         seen = set()
@@ -200,18 +247,48 @@ class N8n:
 
 
 def validate(path: Path, row) -> tuple[dict, str, str]:
+    # Validate the ENTIRE JSON stream, without materializing hundreds of MB of node output.
+    import ijson
+    scalar = {"id", "workflowId", "startedAt", "stoppedAt", "status", "finished",
+              "waitTill", "deletedAt", "dataTooLargeToDisplay", "jsonSizeBytes",
+              "binaryDataSizeBytes", "workflowVersionId", "workflowData.name"}
+    record = {}
+    has_data = False
+    has_run = False
+    run_roots = ("data.resultData.runData", "data.runData")
     with path.open("rb") as f:
-        record = json.load(f)
-    if not isinstance(record, dict) or str(record.get("id")) != row["id"]:
+        for prefix, event, value in ijson.parse(f):
+            if prefix in scalar and event in ("string", "number", "boolean", "null"):
+                record[prefix] = value
+            if prefix == "data" and event == "start_map":
+                has_data = True
+            if event == "start_map" and any(prefix.startswith(root + ".") and prefix.endswith(".item")
+                                            for root in run_roots):
+                has_run = True
+    if str(record.get("id")) != row["id"]:
         raise ValueError("Response is not the requested execution")
     if str(record.get("workflowId")) != row["workflow_id"]:
         raise ValueError("Workflow ID mismatch")
     if not terminal(record):
         raise NotReady("Execution not terminal")
-    if record.get("data") is None:
+    if record.get("dataTooLargeToDisplay") not in (False, None):
+        raise NotReady("n8n execution exceeds display limit; full data not returned")
+    if not has_data:
         raise NotReady("n8n returned no execution data")
-    workflow = record.get("workflowData") or {}
-    name = clean(workflow.get("name") or row["workflow_id"])
+    # Empty runData may be a valid no-op. Archive it, but never destroy the source on such evidence.
+    stopped = record.get("stoppedAt")
+    record["complete_for_purge"] = bool(
+        has_run and isinstance(stopped, str) and stopped and
+        str(record.get("status", "")).lower() in TERMINAL and not record.get("waitTill") and
+        not record.get("deletedAt") and record.get("dataTooLargeToDisplay") is not True and
+        record.get("binaryDataSizeBytes") == 0
+    )
+    if record["complete_for_purge"]:
+        try:
+            datetime.fromisoformat(stopped.replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            record["complete_for_purge"] = False
+    name = clean(record.get("workflowData.name") or row["workflow_id"])
     date, month = stamp(record)
     return record, f"{name}__{date}__execution_{clean(row['id'])}.json", month
 
@@ -295,7 +372,7 @@ class Drive:
         return fid
 
     def verify(self, actual, row, parent):
-        if not actual or actual.get("trashed") or actual.get("md5Checksum") != row["checksum"]                 or int(actual.get("size") or -1) != row["size"] or parent not in actual.get("parents", [])                 or actual.get("appProperties", {}).get("executionId") != row["id"]                 or actual.get("appProperties", {}).get("archiveNamespace") != self.ns:
+        if not actual or actual.get("trashed") or actual.get("md5Checksum") != row["checksum"]                 or int(actual.get("size") or -1) != row["size"] or parent not in actual.get("parents", [])                 or actual.get("appProperties", {}).get("executionId") != row["id"]                 or actual.get("appProperties", {}).get("archiveNamespace") != self.ns                 or actual.get("appProperties", {}).get("workflowId") != row["workflow_id"]:
             raise ValueError("Drive checksum, size, parent or identity mismatch; spool retained")
 
     def upload(self, row):
@@ -306,6 +383,7 @@ class Drive:
         workflow_key = "workflow:" + row["workflow_id"]
         workflow_folder = self.create_folder(workflow_key, clean(workflow_name) + " [" + clean(row["workflow_id"]) + "]", root)
         parent = self.create_folder(workflow_key + ":" + row["month"], row["month"], workflow_folder)
+        self.store.update(row["id"], drive_parent=parent)
         fid = row["drive_id"]
         if not fid:
             matches = self.list_props("executionId", row["id"], parent)
@@ -319,8 +397,31 @@ class Drive:
         else:
             existing = self.get(fid)
             if existing:
-                self.verify(existing, row, parent)
-                return fid
+                try:
+                    self.verify(existing, row, parent)
+                    return fid
+                except ValueError:
+                    if not row["archive_complete"] or not row["repair_checksum"]:
+                        raise
+                    legacy = {**dict(row), "size": row["repair_size"], "checksum": row["repair_checksum"]}
+                    self.verify(existing, legacy, parent)
+                    # Only overwrite an explicitly selected, verified small placeholder bearing the truncation flag.
+                    if int(existing.get("size", -1)) > 5 * 1024 * 1024:
+                        raise ValueError("Legacy repair placeholder too large")
+                    raw = self.api.get_media(fileId=fid).execute(num_retries=2)
+                    if len(raw) != legacy["size"] or hashlib.md5(raw, usedforsecurity=False).hexdigest() != legacy["checksum"]:
+                        raise ValueError("Legacy repair placeholder checksum mismatch")
+                    stub = json.loads(raw)
+                    if (str(stub.get("id")) != row["id"] or str(stub.get("workflowId")) != row["workflow_id"]
+                            or stub.get("dataTooLargeToDisplay") is not True):
+                        raise ValueError("Legacy archive is not a confirmed truncated placeholder")
+                    media = MediaFileUpload(row["path"], mimetype="application/json", chunksize=4 * 1024 * 1024, resumable=True)
+                    request = self.api.update(fileId=fid, media_body=media, fields=DRIVE_FIELDS)
+                    result = None
+                    while result is None:
+                        _, result = request.next_chunk(num_retries=3)
+                    self.verify(self.get(fid), row, parent)
+                    return fid
         body = {"id": fid, "name": row["name"], "mimeType": "application/json",
                 "parents": [parent],
                 "appProperties": {"archiveNamespace": self.ns, "executionId": row["id"],
@@ -360,41 +461,111 @@ def download_jobs(source, store, spool, limit, max_bytes, allow, deny, newest_fi
             # Recover a complete spool file from a crash after atomic rename.
             if not path.exists():
                 source.download(row["id"], tmp, max_bytes - used)
-                _, name, month = validate(tmp, row)
+                record, name, month = validate(tmp, row)
                 size, checksum = hashes(tmp)
                 tmp.replace(path)
                 used += size
             else:
-                _, name, month = validate(path, row)
+                record, name, month = validate(path, row)
                 size, checksum = hashes(path)
             store.update(row["id"], status="downloaded", path=str(path), name=name, month=month,
-                         size=size, checksum=checksum, attempts=0, retry_at=0, reason=None)
+                         size=size, checksum=checksum, attempts=0, retry_at=0, reason=None,
+                         archive_complete=int(record["complete_for_purge"]),
+                         source_stopped=record.get("stoppedAt"),
+                         source_json_size=int(record.get("jsonSizeBytes") or 0))
             done += 1
             if used >= max_bytes:
                 break
         except Exception as exc:
             LOG.warning("download execution=%s: %s", row["id"], safe_error(exc))
             store.fail(row, safe_error(exc), isinstance(exc, Unavailable))
+            if isinstance(exc, NotReady) and path.exists():
+                used -= path.stat().st_size
+                path.unlink(missing_ok=True)
         finally:
             tmp.unlink(missing_ok=True)
     return done
 
 
-def upload_jobs(drive, store, limit, allow, deny, newest_first=False):
+def upload_jobs(drive, store, limit, allow, deny, newest_first=False, after_upload=None):
     done = 0
     for row in store.queue("downloaded", limit, allow, deny, newest_first):
         try:
             path = Path(row["path"])
             if not path.exists() or hashes(path) != (row["size"], row["checksum"]):
                 raise ValueError("Spool missing or corrupted")
+            record, _, _ = validate(path, row)
+            if row["repair_checksum"] and not record["complete_for_purge"]:
+                raise NotReady("Repair still lacks complete execution data")
+            # Migrate only spool files actually validated under the new contract, never historical uploaded placeholders.
+            store.update(row["id"], archive_complete=int(record["complete_for_purge"]),
+                         source_stopped=record.get("stoppedAt"), source_json_size=int(record.get("jsonSizeBytes") or 0))
+            row = store.db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
             fid = drive.upload(row)
             # Update durable state before removing the recoverable spool copy.
-            store.update(row["id"], status="uploaded", drive_id=fid, retry_at=0, reason=None)
+            store.update(row["id"], status="uploaded", drive_id=fid, retry_at=0, reason=None,
+                         purge_state="eligible" if row["archive_complete"] else "unverified",
+                         repair_size=None, repair_checksum=None)
             path.unlink(missing_ok=True)
             done += 1
+            if after_upload is not None:
+                # The durable verified-upload record is committed before attempting source deletion.
+                try:
+                    after_upload(row["id"])
+                except Exception as exc:
+                    LOG.warning("post-upload cleanup deferred execution=%s: %s", row["id"], safe_error(exc))
         except Exception as exc:
             LOG.warning("upload execution=%s: %s", row["id"], safe_error(exc))
-            store.fail(row, safe_error(exc))
+            if isinstance(exc, NotReady):
+                # Old versions could spool a truncated response; remove only that invalid local copy and retry source.
+                path.unlink(missing_ok=True)
+                store.update(row["id"], status="pending", archive_complete=0, reason=safe_error(exc), retry_at=now()+60)
+            else:
+                store.fail(row, safe_error(exc))
+    return done
+
+def purge_jobs(source, delete_source, drive, store, limit, allow, deny, only_id=None):
+    """Delete only an individually reverified full archive, using an explicit delete credential."""
+    done = 0
+    if only_id is None:
+        rows = store.queue_purge(limit, allow, deny)
+    else:
+        row = store.db.execute("SELECT * FROM jobs WHERE id=?", (only_id,)).fetchone()
+        rows = [row] if row and row["workflow_id"] in allow - deny and row["status"]=="uploaded" and row["archive_complete"] and row["purge_state"] in ("eligible","deleting") and row["purge_retry_at"]<=now() else []
+    for row in rows:
+        eid = row["id"]
+        try:
+            if not row["drive_id"] or not row["drive_parent"] or not row["checksum"] or not row["source_stopped"]:
+                raise ValueError("Missing complete archive provenance")
+            drive.verify(drive.get(row["drive_id"]), row, row["drive_parent"])
+            try:
+                meta = source.metadata(eid)
+            except Unavailable:
+                store.update(eid, purge_state="source_missing", purged_at=now(), purge_reason="source already absent")
+                continue
+            if (str(meta.get("id")) != eid or str(meta.get("workflowId")) != row["workflow_id"]
+                    or str(meta.get("status", "")).lower() not in TERMINAL
+                    or meta.get("stoppedAt") != row["source_stopped"] or meta.get("waitTill") or meta.get("deletedAt")):
+                raise ValueError("Source identity or terminal state changed")
+            if row["source_json_size"] and meta.get("jsonSizeBytes") not in (None, row["source_json_size"]):
+                raise ValueError("Source execution data size changed")
+            store.update(eid, purge_state="deleting", purge_reason=None)
+            deleted = delete_source.delete_execution(eid)
+            try:
+                source.metadata(eid)
+            except Unavailable:
+                store.update(eid, purge_state="deleted" if deleted else "source_missing",
+                             purged_at=now(), purge_retry_at=0, purge_reason=None)
+                done += bool(deleted)
+                LOG.info("Verified archive; source execution=%s %s", eid, "deleted" if deleted else "already absent")
+            else:
+                raise RuntimeError("Source deletion not yet verified")
+        except Exception as exc:
+            attempts = row["purge_attempts"] + 1
+            store.update(eid, purge_state="eligible", purge_attempts=attempts,
+                         purge_retry_at=now()+min(3600,15*(2**min(attempts,8))),
+                         purge_reason=safe_error(exc))
+            LOG.warning("purge execution=%s deferred: %s", eid, safe_error(exc))
     return done
 
 
@@ -420,6 +591,7 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true", help="Run one scan and one batch only")
+    parser.add_argument("--repair-execution", help="Requeue one legacy uploaded truncated placeholder; run with worker stopped")
     parser.add_argument("--status", action="store_true", help="Print durable queue counts without network access")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -454,6 +626,15 @@ def main():
     deny = as_set("EXCLUDE_WORKFLOW_IDS")
     if not allow - deny:
         raise SystemExit("Set WORKFLOW_WHITELIST in .env to the workflow IDs to archive.")
+    if args.repair_execution:
+        store.request_repair(args.repair_execution, allow, deny)
+        print("Execution queued for verified repair; no deletion performed.")
+        return
+    purge_enabled = os.environ.get("DELETE_AFTER_ARCHIVE", "false").strip().lower() == "true"
+    delete_key = os.environ.get("N8N_DELETE_API_KEY", "").strip()
+    delete_source = N8n(base, delete_key) if purge_enabled and delete_key else None
+    if purge_enabled and delete_source is None:
+        LOG.error("DELETE_AFTER_ARCHIVE requested but N8N_DELETE_API_KEY missing; archive only, cleanup disabled.")
     batch = env_int("BATCH_SIZE", 100)
     interval = env_int("POLL_SECONDS", 900, 60)
     max_pages = env_int("MAX_SCAN_PAGES", 200)
@@ -499,7 +680,13 @@ def main():
             if drive is None:
                 drive = Drive(google_service(token), store, ns, root_name)
             drive.folder_cache.clear()
-            uploads = upload_jobs(drive, store, batch, allow, deny, newest_first=bool(manual))
+            callback = None
+            if delete_source is not None:
+                callback = lambda eid: purge_jobs(source, delete_source, drive, store, 1, allow, deny, only_id=eid)
+            uploads = upload_jobs(drive, store, batch, allow, deny, newest_first=bool(manual), after_upload=callback)
+            if delete_source is not None:
+                purged = purge_jobs(source, delete_source, drive, store, batch, allow, deny)
+                LOG.info("Verified source cleanup retries deleted=%s", purged)
         except Exception as exc:
             LOG.error("Drive unavailable: %s; downloaded JSON remains in spool", safe_error(exc))
             drive = None
@@ -523,3 +710,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
