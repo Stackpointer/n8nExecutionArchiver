@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from archiver import Store, terminal, validate, hashes, download_jobs, upload_jobs, Unavailable, Drive, N8n
+from archiver import Store, terminal, validate, hashes, download_jobs, upload_jobs, Unavailable, Drive, N8n, DeferredDownload
 
 BASE = {"id":"100001","workflowId":"w1","startedAt":"2026-12-27T20:31:00Z",
         "stoppedAt":"2026-12-27T20:32:00Z","status":"success","finished":True,
@@ -55,6 +55,60 @@ class CoreTests(unittest.TestCase):
 
     def row(self):
         return self.store.db.execute("SELECT * FROM jobs WHERE id=?", (BASE["id"],)).fetchone()
+
+
+    def test_api_download_size_guard_blocks_the_confirmed_oom_case(self):
+        source = N8n.__new__(N8n)
+        source.max_api_bytes = 100 * 1024 ** 2
+        meta = {**BASE, "jsonSizeBytes": 231973938}
+        with patch.object(source, "metadata", return_value=meta) as metadata, patch.object(source, "get") as full:
+            with self.assertRaises(DeferredDownload) as error:
+                source.download(BASE["id"], self.spool / "blocked.json", 10 ** 9)
+            metadata.assert_called_once_with(BASE["id"])
+            full.assert_not_called()
+            self.assertEqual(error.exception.size, 231973938)
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_unknown_api_size_fails_closed(self):
+        source = N8n.__new__(N8n)
+        source.max_api_bytes = 100 * 1024 ** 2
+        for size in (None, 0, "123", True, -1):
+            with patch.object(source, "metadata", return_value={**BASE, "jsonSizeBytes": size}), patch.object(source, "get") as full:
+                with self.assertRaises(DeferredDownload):
+                    source.download(BASE["id"], self.spool / "blocked.json", 10 ** 9)
+                full.assert_not_called()
+
+    def test_small_metadata_allows_exact_byte_stream(self):
+        source = N8n.__new__(N8n)
+        source.max_api_bytes = 100 * 1024 ** 2
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def iter_content(self, chunk_size): yield RAW
+        path = self.spool / "small.json"
+        with patch.object(source, "metadata", return_value={**BASE, "jsonSizeBytes": len(RAW)}), patch.object(source,"get",return_value=Response()) as full:
+            source.download(BASE["id"], path, 10 ** 6)
+            full.assert_called_once_with("/executions/" + BASE["id"], params={"includeData": "true"}, stream=True)
+        self.assertEqual(path.read_bytes(), RAW)
+
+    def test_deferred_repair_identity_preserved_and_no_automatic_retry(self):
+        self.add()
+        self.store.update(BASE["id"], drive_id="legacy-id", repair_checksum="legacy-md5", repair_size=123)
+        source = N8n.__new__(N8n)
+        source.max_api_bytes = 100 * 1024 ** 2
+        with patch.object(source, "metadata", return_value={**BASE, "jsonSizeBytes": 231973938}), patch.object(source, "get") as full:
+            self.assertEqual(download_jobs(source, self.store, self.spool, 100, 10 ** 9, {"w1"}, set()), 0)
+            full.assert_not_called()
+        row = self.row()
+        self.assertEqual(row["status"], "deferred")
+        self.assertEqual(row["repair_checksum"], "legacy-md5")
+        self.assertEqual(row["drive_id"], "legacy-id")
+        self.assertEqual(row["archive_complete"], 0)
+        self.assertEqual(self.store.queue("pending", 100, {"w1"}, set()), [])
+        self.assertEqual(self.store.queue_purge(100, {"w1"}, set()), [])
+        self.store.retry_deferred(BASE["id"], {"w1"}, set())
+        self.assertEqual(self.row()["status"], "pending")
+        self.assertEqual(self.row()["repair_checksum"], "legacy-md5")
 
     def test_terminal_statuses_and_late_completion(self):
         for status in ("new","running","waiting"):
@@ -170,4 +224,5 @@ class CoreTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
 
