@@ -1,6 +1,6 @@
 # n8n Execution Archiver
 
-A lightweight, independent Python service that regularly archives n8n execution JSON files to Google Drive. It runs in its own Docker container and uses the public **read-only** n8n API. It does not execute or modify workflows, change n8n retention settings, or call any LLM.
+A lightweight, independent Python service that regularly archives n8n execution JSON files to Google Drive. It runs in its own Docker container and uses the public n8n API (read-only by default). It does not execute or modify workflows, change n8n retention settings, or call any LLM.
 
 ## Features
 
@@ -186,3 +186,35 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8788/control" -Method Post -Headers $he
 Use a fresh request ID for each new request; retries of the same ID are idempotent while status is retained in this worker's memory. A restart loses request status, but never the persistent execution queue/spool.
 
 Run local unit tests with `python -m unittest -v test_archiver.py test_control.py test_archive_now.py`.
+## Optional verified source cleanup and large execution logs
+
+The default remains archive-only. To opt in to deleting individual archived **n8n executions**, set these local settings in `.env`:
+
+```dotenv
+DELETE_AFTER_ARCHIVE=true
+N8N_DELETE_API_KEY=
+```
+
+Create a separate n8n API key with the minimum applicable execution delete permission, not a workflow administration key. The regular read key still reads the source metadata. Never commit either key. If the delete key is missing the archiver continues exporting and disables cleanup. Start with `DELETE_AFTER_ARCHIVE=false` to validate normal exports, then opt in.
+
+After each upload the archiver commits the verified archive record to its own SQLite database, verifies the Drive file ID, namespace, workflow/ execution identity, expected folder, exact byte size and MD5 again, confirms the source is terminal and unchanged, and calls the n8n DELETE execution endpoint for **that individual execution ID**. Deletion is verified by an absent source. An uncertain or failed delete is checked before a retry; the verified Drive file is never deleted. The whitelist and exclusions apply to both archive and cleanup. The tool will not delete executions with empty run data, truncation flags, binary data (not backed up by JSON), missing completion/provenance, changed source metadata, missing or different Drive files, or legacy uploads which were not validated under the new contract. Cleanup is opt-in and irreversible from the n8n execution UI; the retained archive is the recovery record. SQLite may reuse freed pages rather than immediately shrink the database; no VACUUM is performed.
+
+n8n 2.45.6 limits display/API execution payloads to 100 MiB by default. To export larger logs, add the following **to the n8n container's environment**, not this archiver container:
+
+```
+EXECUTIONS_DATA_MAX_DISPLAY_SIZE=524288000
+```
+
+This is 500 MiB. Apply at a safe maintenance time; recreating/restarting n8n interrupts active workflows and the larger response can increase n8n RAM use. Retain the normal size limit if the machine cannot safely load a large response. See [n8n 2.45.6 execution configuration](https://raw.githubusercontent.com/n8n-io/n8n/n8n%402.45.6/packages/%40n8n/config/src/configs/executions.config.ts). The archiver streams the download to disk and validates the whole JSON using a streaming parser; it preserves exact bytes and rejects n8n's `dataTooLargeToDisplay` placeholders without marking them uploaded. Large data must still be retained by n8n and within the configured spool budget.
+
+### Recover one previously archived truncated placeholder
+
+If an older archiver already uploaded a truncation placeholder, and the original execution still exists, stop the worker and queue that ID explicitly after raising the n8n display limit:
+
+```sh
+docker compose stop archiver
+docker compose run --rm archiver python /app/archiver.py --repair-execution 123456
+docker compose up -d --build archiver
+```
+
+The repair command changes only the local queue, not n8n or Drive. A subsequent scan retries the full download. Replacement at the same Drive ID is allowed only if the existing small file matches the legacy checksum and explicitly contains the n8n truncation flag and same execution/workflow ID. The verified complete archive then replaces the placeholder; if anything fails, no source deletion occurs. Previous complete archives are not requeued or deleted automatically. When cleanup is enabled, a repaired full archive may become eligible after verification.
