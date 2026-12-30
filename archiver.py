@@ -9,6 +9,9 @@ import re
 import sqlite3
 import time
 from datetime import datetime, timezone
+from itertools import islice
+
+from control import ScanRequests, start_control
 from pathlib import Path
 from urllib.parse import quote
 
@@ -99,13 +102,14 @@ class Store:
         self.db.commit()
         return self.db.total_changes - before
 
-    def queue(self, status: str, limit: int, allow: set[str], deny: set[str]):
+    def queue(self, status: str, limit: int, allow: set[str], deny: set[str], newest_first=False):
         eligible = sorted(allow - deny)
         if not eligible:
             return []
         marks = ",".join("?" for _ in eligible)
+        order = "started DESC,id DESC" if newest_first else "started,id"
         return list(self.db.execute("SELECT * FROM jobs WHERE status=? AND retry_at<=? "
-                                    f"AND workflow_id IN ({marks}) ORDER BY started,id LIMIT ?",
+                                    f"AND workflow_id IN ({marks}) ORDER BY {order} LIMIT ?",
                                     (status, now(), *eligible, limit)))
 
     def update(self, eid: str, **fields):
@@ -119,8 +123,14 @@ class Store:
                     retry_at=now() + min(3600, 15 * (2 ** min(attempts, 8))),
                     status="missing" if permanent else row["status"])
 
-    def counts(self):
-        return dict(self.db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+    def counts(self, allow=None, deny=None):
+        if allow is None:
+            return dict(self.db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+        eligible = sorted(allow - (deny or set()))
+        if not eligible:
+            return {}
+        marks = ",".join("?" for _ in eligible)
+        return dict(self.db.execute(f"SELECT status,count(*) FROM jobs WHERE workflow_id IN ({marks}) GROUP BY status", eligible))
 
     def folder(self, key: str):
         row = self.db.execute("SELECT id FROM folders WHERE key=?", (key,)).fetchone()
@@ -338,10 +348,10 @@ def safe_error(exc):
     return type(exc).__name__ + (f" HTTP {status}" if status else "")
 
 
-def download_jobs(source, store, spool, limit, max_bytes, allow, deny):
+def download_jobs(source, store, spool, limit, max_bytes, allow, deny, newest_first=False):
     used = sum(p.stat().st_size for p in spool.glob("*.json"))
     done = 0
-    for row in store.queue("pending", limit, allow, deny):
+    for row in store.queue("pending", limit, allow, deny, newest_first):
         # Derive a filesystem-safe unique path independent of provider identifiers.
         key = hashlib.sha256(row["id"].encode()).hexdigest()
         path = spool / (key + ".json")
@@ -370,9 +380,9 @@ def download_jobs(source, store, spool, limit, max_bytes, allow, deny):
     return done
 
 
-def upload_jobs(drive, store, limit, allow, deny):
+def upload_jobs(drive, store, limit, allow, deny, newest_first=False):
     done = 0
-    for row in store.queue("downloaded", limit, allow, deny):
+    for row in store.queue("downloaded", limit, allow, deny, newest_first):
         try:
             path = Path(row["path"])
             if not path.exists() or hashes(path) != (row["size"], row["checksum"]):
@@ -455,36 +465,60 @@ def main():
         p = Path(row[0])
         if p.parent == spool:
             p.unlink(missing_ok=True)
+    control = ScanRequests()
+    control_token = os.environ.get("ARCHIVER_TRIGGER_TOKEN", "").strip()
+    manual_pages = env_int("MANUAL_SCAN_PAGES", 2)
+    if manual_pages > max_pages:
+        manual_pages = max_pages
+    if control_token and not args.once:
+        start_control(control, control_token, host="0.0.0.0", port=8788)
+        LOG.info("Authenticated on-demand control enabled (container port 8788)")
     drive = None
     scan_at = 0
     while True:
-        if now() >= scan_at:
-            discovered = 0
-            problems = 0
+        manual = control.begin()
+        discovered = 0
+        problems = 0
+        drive_unavailable = False
+        if manual or now() >= scan_at:
             for workflow_id in sorted(allow - deny):
                 try:
-                    for page in source.pages(max_pages, workflow_id):
+                    pages = source.pages(max_pages, workflow_id)
+                    # Manual requests scan recent pages first without waiting for a historic backfill.
+                    for page in (islice(pages, manual_pages) if manual else pages):
                         discovered += store.discover(page, {workflow_id}, deny)
                 except Exception as exc:
                     problems += 1
                     LOG.error("scan incomplete for workflow=%s: %s", workflow_id, safe_error(exc))
             LOG.info("scan complete: %s new executions; %s workflow scan errors", discovered, problems)
-            scan_at = now() + interval
-        downloads = download_jobs(source, store, spool, batch, max_bytes, allow, deny)
+            if not manual:
+                scan_at = now() + interval
+        downloads = download_jobs(source, store, spool, batch, max_bytes, allow, deny, newest_first=bool(manual))
         uploads = 0
         try:
             if drive is None:
                 drive = Drive(google_service(token), store, ns, root_name)
             drive.folder_cache.clear()
-            uploads = upload_jobs(drive, store, batch, allow, deny)
+            uploads = upload_jobs(drive, store, batch, allow, deny, newest_first=bool(manual))
         except Exception as exc:
             LOG.error("Drive unavailable: %s; downloaded JSON remains in spool", safe_error(exc))
             drive = None
+            drive_unavailable = True
         counts = store.counts()
         LOG.info("downloaded=%s uploaded=%s queue=%s", downloads, uploads, counts)
+        if manual:
+            eligible_counts = store.counts(allow, deny)
+            pending = eligible_counts.get("pending", 0)
+            downloaded = eligible_counts.get("downloaded", 0)
+            # This confirms one fast pass, not an exhaustive history scan.
+            status = "partial" if problems or drive_unavailable or pending or downloaded else "completed"
+            control.finish(manual, status, discovered=discovered, downloaded=downloads,
+                           uploaded=uploads, scanErrors=problems, driveUnavailable=drive_unavailable,
+                           pending=pending, waitingUpload=downloaded)
+            LOG.info("On-demand archive pass finished: %s", status)
         if args.once:
             return
-        time.sleep(2 if downloads == batch or uploads == batch else min(60, interval))
+        control.wait(2 if downloads == batch or uploads == batch else min(60, interval))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,8 @@ services:
     volumes:
       - ./state:/state
       - ./secrets:/run/archiver-secrets:ro
+    ports:
+      - "127.0.0.1:${ARCHIVER_CONTROL_PORT:-8788}:8788"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     logging:

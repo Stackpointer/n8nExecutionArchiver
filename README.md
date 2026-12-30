@@ -146,3 +146,43 @@ The tests use mock sources and uploads to validate the allowlist, pagination, by
 - [Google OAuth for desktop apps](https://developers.google.com/identity/protocols/oauth2/native-app)
 - [Google Drive API scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
 - [Google Drive uploads](https://developers.google.com/drive/api/guides/manage-uploads)
+
+## On-demand archive (optional)
+
+This adds an **authenticated manual request**, without replacing the periodic scan or starting a second worker. The request wakes the existing worker. If a scan/upload is already in progress, requests queue and coalesce into its next pass. Manual passes read the most recent `MANUAL_SCAN_PAGES` pages per **already whitelisted** workflow and prioritize newest pending downloads/uploads; scheduled full scans still process the historical backlog oldest first. Request status reports one fast pass, not an exhaustive history scan or a guarantee that a still-running n8n execution is archived. Only completed executions are collected.
+
+### One-time installation on the Docker/n8n host
+
+1. Pull the updated repository. Keep the existing local `.env`, `state/` and `secrets/` directories; no Google reauthorization should be necessary.
+2. Generate a random secret locally (PowerShell example):
+   ```powershell
+   $bytes = New-Object byte[] 32
+   [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+   $token = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+   $token
+   ```
+   Add `ARCHIVER_TRIGGER_TOKEN=<your generated token>` to the ignored `.env`. Optionally set `ARCHIVER_CONTROL_PORT=8788` (the default) and `MANUAL_SCAN_PAGES=2`. A blank token disables the control listener. **Never send the token in chat or commit it.**
+3. Run `docker compose up -d --build archiver` (or `Start.bat`). The control port is only published on the host's **127.0.0.1**, not a public interface. If the default port is occupied, choose a different host port in `.env` and update the bridge accordingly.
+4. Import `n8n/ArchiveLogsNow.json` into your local n8n. Create an n8n **Header Auth** credential with name `Authorization` and value `Bearer <your generated token>`. Assign that credential to **both** the Webhook and HTTP Request nodes. The HTTP Request URL defaults to `http://127.0.0.1:8788/control` because n8n runs on the same host; if n8n also runs inside Docker, use a private shared Docker network and the archiver service hostname instead, never publish the worker publicly. Review the workflow, save/publish it, and copy its **production** webhook URL (not the test URL).
+5. In this GitHub repository's Settings → Secrets and variables → Actions, create these **repository secrets**:
+   - `ARCHIVER_TRIGGER_URL`: the HTTPS **production** webhook URL from step 4, reachable by the GitHub runner.
+   - `ARCHIVER_TRIGGER_TOKEN`: the same generated secret, without the Bearer prefix.
+   - If the n8n ingress uses Cloudflare Access, set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` to an already authorized service token. Both must be set or both omitted. Keep Cloudflare Access protection in place; do not make a public unprotected bypass for this endpoint. No new paid resources are required.
+6. In GitHub Actions, run **Archive logs now**. The job reports `completed` or `partial` (including scan errors or pending local uploads), actual upload counts, and exits nonzero if the fast pass was not complete. It waits up to eight minutes for the worker and never logs execution contents or sends Telegram notifications. If the job cannot reach the webhook, verify existing Cloudflare Access service-token permissions and n8n Header Auth; do not weaken authentication.
+
+The GitHub workflow also accepts a single newly added `archive-requests/<unique-id>.json` marker on the default `main` branch, containing exactly `{"schemaVersion":1,"action":"scan"}`. This lets an authorized GitHub app trigger a scan using repository access without needing shell access to the Docker host. It cannot change the whitelist, select arbitrary endpoints, execute workflows or upload data to another destination.
+
+### Local smoke test (not required if the GitHub pipeline succeeds)
+
+On the Docker host with the token loaded in your shell:
+```powershell
+$id = [guid]::NewGuid().ToString()
+$headers = @{ Authorization = "Bearer $token" }
+$body = @{ action = "scan"; requestId = $id } | ConvertTo-Json
+Invoke-RestMethod -Uri "http://127.0.0.1:8788/control" -Method Post -Headers $headers -ContentType "application/json" -Body $body
+$status = @{ action = "status"; requestId = $id } | ConvertTo-Json
+Invoke-RestMethod -Uri "http://127.0.0.1:8788/control" -Method Post -Headers $headers -ContentType "application/json" -Body $status
+```
+Use a fresh request ID for each new request; retries of the same ID are idempotent while status is retained in this worker's memory. A restart loses request status, but never the persistent execution queue/spool.
+
+Run local unit tests with `python -m unittest -v test_archiver.py test_control.py test_archive_now.py`.
