@@ -30,6 +30,13 @@ class NotReady(Exception):
     """Execution may still complete or its full data may not yet be accessible."""
 
 
+class DeferredDownload(Exception):
+    """Full response was deliberately not requested; avoid a source heap failure."""
+    def __init__(self, reason, size=None):
+        super().__init__(reason)
+        self.size = size
+
+
 def now() -> float:
     return time.time()
 
@@ -116,6 +123,12 @@ class Store:
         self.update(eid, status="pending", retry_at=0, attempts=0,
                     repair_size=row["size"], repair_checksum=row["checksum"], reason="repair requested")
 
+    def retry_deferred(self, eid, allow, deny):
+        row = self.db.execute("SELECT * FROM jobs WHERE id=?", (eid,)).fetchone()
+        if not row or row["workflow_id"] not in allow - deny or row["status"] != "deferred":
+            raise ValueError("Retry requires a deferred execution in this archive whitelist")
+        self.update(eid, status="pending", retry_at=0, attempts=0, reason="deferred retry requested")
+
     def bind_instance(self, namespace: str):
         old = self.db.execute("SELECT value FROM settings WHERE key='namespace'").fetchone()
         if old and old[0] != namespace:
@@ -175,7 +188,10 @@ class Store:
 
 
 class N8n:
-    def __init__(self, base: str, api_key: str):
+    def __init__(self, base: str, api_key: str, max_api_bytes: int = 100 * 1024 ** 2):
+        self.max_api_bytes = max_api_bytes
+        if type(max_api_bytes) is not int or max_api_bytes <= 0:
+            raise ValueError("Invalid execution API size limit")
         import requests
         self.session = requests.Session()
         self.session.headers.update({"X-N8N-API-KEY": api_key, "Accept": "application/json"})
@@ -233,6 +249,20 @@ class N8n:
         raise RuntimeError("MAX_SCAN_PAGES reached; increase to cover all retained executions")
 
     def download(self, eid: str, file: Path, remaining: int):
+        # n8n materializes its JSON before the client can stream it. A large response
+        # can exhaust the n8n process heap; checking the client spool limit is too late.
+        meta = self.metadata(eid)
+        if not isinstance(meta, dict) or str(meta.get("id")) != str(eid):
+            raise NotReady("Execution metadata identity mismatch")
+        if not terminal(meta):
+            raise NotReady("Execution is not terminal")
+        size = meta.get("jsonSizeBytes")
+        if type(size) is not int or size <= 0:
+            raise DeferredDownload("API_SIZE_UNKNOWN")
+        if size > self.max_api_bytes:
+            raise DeferredDownload("API_SIZE_LIMIT", size)
+        if size > remaining:
+            raise RuntimeError("Spool limit reached")
         endpoint = "/executions/" + quote(eid, safe="")
         with self.get(endpoint, params={"includeData": "true"}, stream=True) as response:
             written = 0
@@ -476,6 +506,12 @@ def download_jobs(source, store, spool, limit, max_bytes, allow, deny, newest_fi
             done += 1
             if used >= max_bytes:
                 break
+        except DeferredDownload as exc:
+            # Preserve the queue row and any legacy repair identity. No HTTP body request,
+            # upload or source deletion; do not retry indefinitely.
+            store.update(row["id"], status="deferred", reason=str(exc), retry_at=0,
+                         source_json_size=exc.size, archive_complete=0)
+            LOG.warning("deferred execution=%s: %s size=%s", row["id"], str(exc), exc.size)
         except Exception as exc:
             LOG.warning("download execution=%s: %s", row["id"], safe_error(exc))
             store.fail(row, safe_error(exc), isinstance(exc, Unavailable))
@@ -592,6 +628,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true", help="Run one scan and one batch only")
     parser.add_argument("--repair-execution", help="Requeue one legacy uploaded truncated placeholder; run with worker stopped")
+    parser.add_argument("--retry-deferred-execution", help="Requeue one deferred execution; keep worker stopped")
     parser.add_argument("--status", action="store_true", help="Print durable queue counts without network access")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -618,7 +655,8 @@ def main():
     api_key = os.environ.get("N8N_API_KEY", "").strip()
     if not api_key:
         raise SystemExit("Set N8N_API_KEY in .env.")
-    source = N8n(base, api_key)
+    max_api_bytes = env_int("MAX_API_EXECUTION_MIB", 100) * 1024 ** 2
+    source = N8n(base, api_key, max_api_bytes=max_api_bytes)
     token = os.environ.get("GOOGLE_TOKEN_FILE", "/run/archiver-secrets/token.json")
     root_name = os.environ.get("ARCHIVE_FOLDER_NAME", "n8n Execution Archive")
     # Fail closed: no workflow is archived unless explicitly whitelisted.
@@ -629,6 +667,10 @@ def main():
     if args.repair_execution:
         store.request_repair(args.repair_execution, allow, deny)
         print("Execution queued for verified repair; no deletion performed.")
+        return
+    if args.retry_deferred_execution:
+        store.retry_deferred(args.retry_deferred_execution, allow, deny)
+        print("Deferred execution queued for guarded retry; no deletion performed.")
         return
     purge_enabled = os.environ.get("DELETE_AFTER_ARCHIVE", "false").strip().lower() == "true"
     delete_key = os.environ.get("N8N_DELETE_API_KEY", "").strip()
@@ -697,11 +739,12 @@ def main():
             eligible_counts = store.counts(allow, deny)
             pending = eligible_counts.get("pending", 0)
             downloaded = eligible_counts.get("downloaded", 0)
+            deferred = eligible_counts.get("deferred", 0)
             # This confirms one fast pass, not an exhaustive history scan.
-            status = "partial" if problems or drive_unavailable or pending or downloaded else "completed"
+            status = "partial" if problems or drive_unavailable or pending or downloaded or deferred else "completed"
             control.finish(manual, status, discovered=discovered, downloaded=downloads,
                            uploaded=uploads, scanErrors=problems, driveUnavailable=drive_unavailable,
-                           pending=pending, waitingUpload=downloaded)
+                           pending=pending, waitingUpload=downloaded, deferred=deferred)
             LOG.info("On-demand archive pass finished: %s", status)
         if args.once:
             return
@@ -710,4 +753,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
