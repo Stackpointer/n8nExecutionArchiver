@@ -85,7 +85,7 @@ def main():
     state = result.get("status")
     if state not in ("completed", "partial", "failed"):
         raise RuntimeError("Archive request has not completed; worker may still be running")
-    counts = {k: result[k] for k in ("discovered", "downloaded", "uploaded", "scanErrors", "pending", "waitingUpload")
+    counts = {k: result[k] for k in ("discovered", "downloaded", "uploaded", "scanErrors", "pending", "waitingUpload", "deferred")
               if type(result.get(k)) is int and result[k] >= 0}
     print(json.dumps({"status": state, **counts}, sort_keys=True))
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
