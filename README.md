@@ -1,10 +1,10 @@
 # n8n Execution Archiver
 
-A lightweight, independent Python service that regularly archives n8n execution JSON files to Google Drive. It runs in its own Docker container and uses the public n8n API (read-only by default). It does not execute or modify workflows, change n8n retention settings, or call any LLM.
+A lightweight, independent Python service that regularly archives n8n execution JSON files to Google Drive. It runs in its own Docker container and uses the public n8n API (read-only by default). It does not execute or modify workflows, change n8n retention settings, or call any LLM. Optional, disabled-by-default cleanup can delete an individual terminal n8n execution only after its complete archive has been verified.
 
 ## Features
 
-- Scans the explicitly whitelisted workflows immediately on startup, then every 15 minutes by default.
+- Scans the explicitly whitelisted workflows immediately on startup, then waits 15 minutes by default between passes (not fixed wall-clock quarter-hour slots).
 - Backfills retained executions, including successes, failures, crashes and cancellations. Running and waiting executions are picked up when they finish.
 - Lists metadata in pages of 250, with a configurable scan limit. Processes the backlog oldest first, in batches.
 - Fetches `GET /api/v1/executions/{id}?includeData=true` and preserves the **original JSON bytes**, including case-distinct keys; no reserialization or truncation.
@@ -85,6 +85,11 @@ All per-installation configuration lives in **`.env`**, created from the tracked
 | `BATCH_SIZE` | `100` | Maximum downloads and uploads per processing pass |
 | `MAX_SCAN_PAGES` | `200` | Max pages of 250 entries per workflow scan; increase for larger backlogs |
 | `MAX_SPOOL_GIB` | `20` | Local pending-JSON limit, in GiB; choose based on free disk space |
+| `ARCHIVER_TRIGGER_TOKEN` | Empty | Optional raw high-entropy secret; blank disables the control listener |
+| `ARCHIVER_CONTROL_PORT` | `8788` | Host loopback port mapped to the worker's internal port 8788 |
+| `MANUAL_SCAN_PAGES` | `2` | Recent pages per whitelisted workflow for bounded manual passes |
+| `DELETE_AFTER_ARCHIVE` | `false` | Opt-in source execution cleanup only after full, verified archive |
+| `N8N_DELETE_API_KEY` | Empty | Separate scoped n8n execution-delete API key (secret) |
 
 Advanced container paths are defined in Compose: the `state/` host directory maps to `/state`, and the `secrets/` directory maps to `/run/archiver-secrets`. The process reads optional `STATE_DIR` and `GOOGLE_TOKEN_FILE` environment overrides; the setup helper reads `GOOGLE_SECRETS_DIR`. If overriding these paths, update the corresponding volume mounts too.
 
@@ -159,20 +164,36 @@ This adds an **authenticated manual request**, without replacing the periodic sc
    $bytes = New-Object byte[] 32
    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
    $token = -join ($bytes | ForEach-Object { $_.ToString("x2") })
-   $token
+   Set-Clipboard -Value $token
    ```
    Add `ARCHIVER_TRIGGER_TOKEN=<your generated token>` to the ignored `.env`. Optionally set `ARCHIVER_CONTROL_PORT=8788` (the default) and `MANUAL_SCAN_PAGES=2`. A blank token disables the control listener. **Never send the token in chat or commit it.**
 3. Run `docker compose up -d --build archiver` (or `Start.bat`). The control port is only published on the host's **127.0.0.1**, not a public interface. If the default port is occupied, choose a different host port in `.env` and update the bridge accordingly.
-4. Import `n8n/ArchiveLogsNow.json` into your local n8n. Create an n8n **Header Auth** credential with name `Authorization` and value `Bearer <your generated token>`. Assign that credential to **both** the Webhook and HTTP Request nodes. The HTTP Request URL defaults to `http://archiver:8788/control` for n8n and the archiver on a private shared Docker network. Configure the shared network locally (for example with an ignored Compose override using the appropriate external network name). If n8n runs directly on the same host instead of inside Docker, use `http://127.0.0.1:8788/control`. Never publish the worker publicly. Review the workflow, save/publish it, and copy its **production** webhook URL (not the test URL).
+4. Import `n8n/ArchiveLogsNow.json` into your local n8n. Create an n8n **Header Auth** credential with name `Authorization` and value `Bearer <your generated token>`. Assign that **dedicated** credential to **both** the Webhook and HTTP Request nodes. Do not edit an unrelated shared credential. In the n8n credential, the header name must be `Authorization` and the value must contain `Bearer ` followed by the raw token. In `.env` and GitHub Secrets, use only the raw token, without that prefix. The HTTP Request URL defaults to `http://archiver:8788/control` for n8n and the archiver on a private shared Docker network. Configure the shared network locally (for example with an ignored Compose override using the appropriate external network name). If n8n runs directly on the same host instead of inside Docker, use `http://127.0.0.1:8788/control`. To connect separate Compose projects, join a locally configured external network via a local, ignored override file. Example (replace the fictional network name with the existing network):
+
+   ```yaml
+   services:
+     archiver:
+       networks: [default, n8n_private]
+   networks:
+     n8n_private:
+       external: true
+       name: example_n8n_default
+   ```
+
+   In this topology, set `N8N_API_URL` to the authorized n8n service hostname on that network; the worker's internal control port remains 8788 regardless of the host port. Never publish the worker publicly. Review the workflow, save/publish it, and copy its **production** webhook URL (not the test URL).
 5. In this GitHub repository's Settings → Secrets and variables → Actions, create these **repository secrets**:
    - `ARCHIVER_TRIGGER_URL`: the HTTPS **production** webhook URL from step 4, reachable by the GitHub runner.
    - `ARCHIVER_TRIGGER_TOKEN`: the same generated secret, without the Bearer prefix.
-   - If the n8n ingress uses Cloudflare Access, set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` to an already authorized service token. Both must be set or both omitted. Keep Cloudflare Access protection in place; do not make a public unprotected bypass for this endpoint. No new paid resources are required.
+   - If the n8n ingress uses Cloudflare Access, set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` to an already authorized service token. Both must be set or both omitted. If a Service Auth application covers only `/api/v1/*`, the service token will not automatically authorize a webhook. Add only the exact authorized `/webhook/archive-logs-now` path to the appropriate protected application, retaining the service-token policy and unrelated webhooks/editor rules. Use the actual protected production endpoint; an instance may advertise a separate webhook hostname. Keep Cloudflare Access protection in place; do not make a public unprotected bypass for this endpoint. No new paid resources are required. If a private deployment repository already has the Cloudflare secrets in GitHub, an equivalent pipeline can run there against the same protected webhook. GitHub does not expose saved secret values for copying, and this public project's configuration should remain generic.
 6. In GitHub Actions, run **Archive logs now**. The job reports `completed` or `partial` (including scan errors or pending local uploads), actual upload counts, and exits nonzero if the fast pass was not complete. It waits up to eight minutes for the worker and never logs execution contents or sends Telegram notifications. If the job cannot reach the webhook, verify existing Cloudflare Access service-token permissions and n8n Header Auth; do not weaken authentication.
 
 The GitHub workflow also accepts a single newly added `archive-requests/<unique-id>.json` marker on the default `main` branch, containing exactly `{"schemaVersion":1,"action":"scan"}`. This lets an authorized GitHub app trigger a scan using repository access without needing shell access to the Docker host. It cannot change the whitelist, select arbitrary endpoints, execute workflows or upload data to another destination.
 
-### Local smoke test (not required if the GitHub pipeline succeeds)
+### Troubleshooting and local smoke test
+
+Start with a status-only request using a never-issued request ID so authentication can be checked without initiating a scan. A 404 response containing `unknown_request` is expected after a successful authenticated round trip to the worker. A 401 from the worker indicates wrong/missing bearer authentication; a 403 `Authorization data is wrong!` from the n8n webhook indicates its Header Auth check failed. A local success but an external 403 may be the Cloudflare Access path/policy rather than the bearer token. A Cloudflare service token authorized only for `/api/v1/*` does not cover the separate webhook. A 302 may be an Access login redirect; do not follow it or weaken authentication.
+
+A successful bounded manual scan returning zero discovered/uploads and zero pending is valid, but does not prove that the entire historical archive is complete or that n8n still retains an older execution. Check the actual execution file and metadata before drawing conclusions.
 
 On the Docker host with the token loaded in your shell:
 ```powershell
@@ -186,6 +207,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8788/control" -Method Post -Headers $he
 Use a fresh request ID for each new request; retries of the same ID are idempotent while status is retained in this worker's memory. A restart loses request status, but never the persistent execution queue/spool.
 
 Run local unit tests with `python -m unittest -v test_archiver.py test_control.py test_archive_now.py`.
+
 ## Optional verified source cleanup and large execution logs
 
 The default remains archive-only. To opt in to deleting individual archived **n8n executions**, set these local settings in `.env`:
@@ -217,4 +239,4 @@ docker compose run --rm archiver python /app/archiver.py --repair-execution 1234
 docker compose up -d --build archiver
 ```
 
-The repair command changes only the local queue, not n8n or Drive. A subsequent scan retries the full download. Replacement at the same Drive ID is allowed only if the existing small file matches the legacy checksum and explicitly contains the n8n truncation flag and same execution/workflow ID. The verified complete archive then replaces the placeholder; if anything fails, no source deletion occurs. Previous complete archives are not requeued or deleted automatically. When cleanup is enabled, a repaired full archive may become eligible after verification.
+The repair command changes only the local queue, not n8n or Drive. Rebuild/pull the new archiver before attempting this; a simple stop/start of an old image cannot add the repair command. Keep `DELETE_AFTER_ARCHIVE=false` until the recovered Drive file is verified. If n8n already pruned the execution, the original cannot be recovered from the truncation placeholder. A subsequent scan retries the full download. Replacement at the same Drive ID is allowed only if the existing small file matches the legacy checksum and explicitly contains the n8n truncation flag and same execution/workflow ID. The verified complete archive then replaces the placeholder; if anything fails, no source deletion occurs. Previous complete archives are not requeued or deleted automatically. When cleanup is enabled, a repaired full archive may become eligible after verification.
