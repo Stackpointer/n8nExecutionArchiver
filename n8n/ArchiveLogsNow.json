@@ -13,13 +13,16 @@
       "name": "Authenticated archive request",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [0, 0],
+      "position": [
+        0,
+        0
+      ],
       "webhookId": "59d27995-70ba-4973-a007-66773b39f060"
     },
     {
       "parameters": {
         "method": "POST",
-        "url": "http://127.0.0.1:8788/control",
+        "url": "http://archiver:8788/control",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
@@ -39,7 +42,10 @@
       "name": "Request local archive worker",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [240, 0]
+      "position": [
+        240,
+        0
+      ]
     },
     {
       "parameters": {
@@ -53,15 +59,34 @@
       "name": "Return archive status",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.4,
-      "position": [480, 0]
+      "position": [
+        480,
+        0
+      ]
     }
   ],
   "connections": {
     "Authenticated archive request": {
-      "main": [[{"node": "Request local archive worker", "type": "main", "index": 0}]]
+      "main": [
+        [
+          {
+            "node": "Request local archive worker",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Request local archive worker": {
-      "main": [[{"node": "Return archive status", "type": "main", "index": 0}]]
+      "main": [
+        [
+          {
+            "node": "Return archive status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
   "settings": {
