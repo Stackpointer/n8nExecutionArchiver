@@ -26,10 +26,10 @@ MAX_VALUE_CHARS = 32 * 1024 * 1024
 MASKED = {MARK, '[redacted]', '<redacted>', '***', '******', 'null', 'undefined', 'none', 'redacted', 'bearer', 'basic'}
 LABELS = {'key', 'name', 'parameter', 'param', 'field', 'setting', 'configkey', 'header', 'headername', 'parametername', 'credentialname'}
 VALUES = {'value', 'val', 'data', 'configvalue', 'parametervalue', 'headervalue', 'defaultvalue', 'secretvalue'}
-SENSITIVE = {'authorization', 'proxyauthorization', 'apikey', 'xapikey', 'xn8napikey', 'token', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'bearertoken', 'password', 'passwd', 'secret', 'clientsecret', 'privatekey', 'signingkey', 'credentialsecret', 'cookie', 'setcookie', 'accesskey', 'accesskeyid', 'secretaccesskey', 'sessiontoken', 'xauthtoken'}
+SENSITIVE = {'authorization', 'proxyauthorization', 'apikey', 'xapikey', 'xn8napikey', 'token', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'bearertoken', 'password', 'passwd', 'secret', 'clientsecret', 'privatekey', 'signingkey', 'credentialsecret', 'cookie', 'setcookie', 'accesskey', 'accesskeyid', 'secretaccesskey', 'sessiontoken', 'xauthtoken', 'xfinnhubtoken', 'finnhubtoken'}
 # Match explicit credentials in unstructured logs, URL queries, and JSON strings.
 # Generic 'key'/'code' are only treated as sensitive in URLs with credential query names.
-CRED_LABEL = r'(?:authorization|proxy[-_ ]?authorization|(?:[\w.-]+[-_ ]+)?api[-_ ]?key|x[-_ ]?api[-_ ]?key|x[-_ ]?n8n[-_ ]?api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|id[-_ ]?token|auth[-_ ]?token|bearer[-_ ]?token|token|password|passwd|client[-_ ]?secret|private[-_ ]?key|secret[-_ ]?access[-_ ]?key|session[-_ ]?token|secret)'
+CRED_LABEL = r'(?:x[-_ ]?finnhub[-_ ]?token|finnhub[-_ ]?token|x[-_ ]?auth[-_ ]?token|authorization|proxy[-_ ]?authorization|(?:[\w.-]+[-_ ]+)?api[-_ ]?key|x[-_ ]?api[-_ ]?key|x[-_ ]?n8n[-_ ]?api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|id[-_ ]?token|auth[-_ ]?token|bearer[-_ ]?token|token|password|passwd|client[-_ ]?secret|private[-_ ]?key|secret[-_ ]?access[-_ ]?key|session[-_ ]?token|secret)'
 TEXT_VALUE = re.compile(r'(?i)(?<![\w.-])(' + CRED_LABEL + r')["\']?\s*[:=]\s*(?:["\']([^"\'\r\n]+)["\']|((?:(?:Bearer|Basic)\s+)?[^\s&,;<>"\'{}\[\]]+))')
 QUERY_VALUE = re.compile(r'(?i)([?&](?:' + CRED_LABEL + r'|key|auth|signature|sig)=)([^&#\s"\'<>]+)')
 BEARER = re.compile(r'(?i)\b(?:Bearer|Basic)\s+([A-Za-z0-9._~+/%=-]{4,})')
@@ -46,7 +46,7 @@ def norm(value):
 
 def sensitive(value):
     n = norm(value)
-    return n in SENSITIVE or (re.fullmatch(r'[A-Za-z0-9_.-]+', str(value)) is not None and n.endswith(('apikey', 'accesstoken', 'refreshtoken', 'authtoken', 'clientsecret', 'privatekey', 'password', 'secretaccesskey'))) or (re.fullmatch(r'[A-Z0-9]+(?:[ _-][A-Z0-9]+)+', str(value)) is not None and n.endswith(('apikey', 'accesstoken', 'clientsecret', 'password')))
+    return n in SENSITIVE or (str(value).lower().startswith(('x-', 'x_')) and re.fullmatch(r'x[a-z0-9]+token', n) is not None) or (re.fullmatch(r'[A-Za-z0-9_.-]+', str(value)) is not None and n.endswith(('apikey', 'accesstoken', 'refreshtoken', 'authtoken', 'clientsecret', 'privatekey', 'password', 'secretaccesskey'))) or (re.fullmatch(r'[A-Z0-9]+(?:[ _-][A-Z0-9]+)+', str(value)) is not None and n.endswith(('apikey', 'accesstoken', 'clientsecret', 'password')))
 
 
 def text_values(value):
@@ -103,6 +103,10 @@ class Inventory:
     def scan_text(self, value):
         if len(value) > MAX_VALUE_CHARS:
             raise RedactionError('oversized scalar cannot be redacted safely')
+        # Every unstructured pattern has a delimiter; avoid regex scanning
+        # large opaque scalar values which cannot contain a labelled secret.
+        if not any(delimiter in value for delimiter in (':', '=', ' ')):
+            return
         for candidate in text_values(value):
             if candidate != MARK and candidate:
                 self.add('string', candidate)

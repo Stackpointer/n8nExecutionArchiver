@@ -90,6 +90,34 @@ class RedactionTests(unittest.TestCase):
                 self.assertEqual(row['checksum'],hashes(Path(row['path']))[1]); return 'new-drive'
         self.assertEqual(upload_jobs(Inspect(),self.store,1,{'w1'},set()),1)
         self.assertFalse(path.exists())
+    def test_header_only_provider_token_with_echo_before_header(self):
+        # A provider header is itself sufficient evidence; no API-key config
+        # row or URL may be present. Echo occurs before credential discovery.
+        synthetic = 'SYNTHETIC-only-header-token-H7'
+        d = {**FULL, 'early_error': 'error from vendor: '+synthetic,
+             'data': {'resultData': {'runData': {'quote': [{'json': {
+                 'request': {'headers': {'X-Finnhub-Token': synthetic}},
+                 'plain_error': 'X-Finnhub-Token: '+synthetic,
+                 'header_record': {'value': synthetic, 'name': 'X-Finnhub-Token'},
+                 'quote': 24.7
+             }}]}}}}
+        self.assertEqual(self.download(Source(d)), 1)
+        row = self.row(); raw = Path(row['path']).read_text()
+        self.assertNotIn(synthetic, raw)
+        self.assertEqual(row['redacted'], 1)
+        self.assertEqual(json.loads(raw)['early_error'], 'error from vendor: '+MARK)
+        self.assertEqual(json.loads(raw)['data']['resultData']['runData']['quote'][0]['json']['quote'], 24.7)
+
+    def test_url_only_token_and_bearer_echo(self):
+        synthetic = 'SYNTHETIC-query-bearer-Q7/+='
+        d = {**FULL, 'echo': synthetic, 'log': 'Bearer '+synthetic,
+             'request': 'https://example.invalid/path?price=12&access_token='+quote(synthetic,safe='')}
+        self.assertEqual(self.download(Source(d)), 1)
+        row = self.row(); raw = Path(row['path']).read_text()
+        self.assertNotIn(synthetic, raw); self.assertNotIn(quote(synthetic,safe=''),raw)
+        self.assertIn('price=12', raw)
+        self.assertEqual(row['redacted'],1);self.assertEqual(row['archive_complete'],0)
+
     def test_conflicting_redacted_key_fails_closed(self):
         d=fixture(); d['conflict']={SECRET:'a',MARK:'b'}
         self.assertEqual(self.download(Source(d)),0)
