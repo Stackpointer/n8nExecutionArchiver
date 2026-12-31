@@ -124,6 +124,14 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(self.row()['status'],'deferred')
         self.assertEqual(self.row()['reason'],'REDACTION_UNSAFE')
         self.assertEqual(self.store.queue('downloaded',10,{'w1'},set()),[])
+    def test_numeric_config_value_and_string_echo(self):
+        d = {**FULL, 'echo': 'failed with 12345678',
+             'config': {'key': 'PROVIDER_API_KEY', 'value': 12345678}}
+        self.assertEqual(self.download(Source(d)), 1)
+        result=json.loads(Path(self.row()['path']).read_text())
+        self.assertEqual(result['config']['value'],MARK)
+        self.assertEqual(result['echo'],'failed with '+MARK)
+
     def test_small_ambiguous_value_preserves_origin_and_no_upload(self):
         d={**FULL,'api_key':'xy'}; self.assertEqual(self.download(Source(d)),0)
         self.assertEqual(self.row()['status'],'deferred'); self.assertEqual(self.row()['reason'],'REDACTION_UNSAFE')

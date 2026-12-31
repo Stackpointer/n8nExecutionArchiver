@@ -74,8 +74,11 @@ class Inventory:
             return
         self.found = True
         if event != 'string':
+            if event != 'number' or len(str(value)) < 4:
+                raise RedactionError('non-string credential is ambiguous')
             self.numeric.add((event, str(value)))
-            return
+            # Numeric config values can also be echoed in textual payloads.
+            value = str(value)
         # Never try to identify an arbitrary substring from a one-character
         # secret; fail closed instead of creating a misleading partial archive.
         if len(value) < 4:

@@ -8,7 +8,7 @@ A lightweight, independent Python service that regularly archives n8n execution 
 - Backfills retained executions, including successes, failures, crashes and cancellations. Running and waiting executions are picked up when they finish.
 - Lists metadata in pages of 250, with a configurable scan limit. Processes the backlog oldest first, in batches.
 - Fetches `GET /api/v1/executions/{id}?includeData=true` and validates the full response and filters recognized credentials before upload. Clean responses retain **original JSON bytes**, including case-distinct keys; transformed responses are explicitly recorded as credential-redacted archives, not raw originals. No truncation.
-- Uses a persistent SQLite queue and local spool. If Google Drive is unavailable, downloaded files remain local and retry automatically. Files are only removed from the local spool after verification of the uploaded file's identity, size and MD5 checksum.
+- Uses a persistent SQLite queue and local spool. If Google Drive is unavailable, downloaded files remain local and retry automatically. The verified outgoing spool is removed only after verification of the uploaded file's identity, size and MD5 checksum. A redundant local raw copy is removed after the sanitized spool state is committed; the source execution remains in n8n.
 - Uses pre-generated Drive file IDs persisted before upload and archive identity properties to prevent duplicate uploads on retries.
 - Organizes uploads into a private folder, with subfolders per workflow ID and UTC month. Does not automatically delete files on Drive or change their access permissions.
 
@@ -123,7 +123,7 @@ The durable queue reports:
 - `downloaded`: local JSON is complete; upload still pending.
 - `uploaded`: file verified on Drive.
 - `missing`: n8n returned 404 when requesting the execution.
-- `deferred`: metadata declares a size above the preflight limit, the size is unavailable, or bounded redaction could not be completed safely. The row and repair identity are retained; no full API response is requested, uploaded or deleted, and the worker continues with other eligible records. Manual passes report `partial` and a `deferred` count if such jobs remain.
+- `deferred`: metadata declares a size above the preflight limit, the size is unavailable, or bounded redaction could not be completed safely. The row and repair identity are retained and the worker continues with other eligible records. API size deferrals occur before a full-response request. Redaction deferrals may retain a private local spool after download; no failed-redaction content is uploaded and the source is not deleted. Manual passes report `partial` and a `deferred` count if such jobs remain.
 
 Transient requests retry with backoff. If the Google account runs out of storage or authorization fails, downloaded files remain in the local spool. If the spool reaches its configured limit, further downloads wait for space. Keep the host powered on, monitor disk/Drive quota and preserve the local `state/` directory. Do not start multiple workers on the same state directory. Logs do not include execution payloads, tokens or API response bodies.
 
