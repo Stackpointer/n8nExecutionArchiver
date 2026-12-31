@@ -1,4 +1,4 @@
-"""n8n execution exporter; exact API bytes and optional verified source cleanup."""
+"""n8n execution exporter; credential-filtered archives and verified source cleanup."""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from itertools import islice
 
 from control import ScanRequests, start_control
+from redaction import redact_file, RedactionError, REDACTION_VERSION
 from pathlib import Path
 from urllib.parse import quote
 
@@ -96,7 +97,9 @@ class Store:
             "drive_parent": "TEXT", "purge_state": "TEXT NOT NULL DEFAULT 'unverified'",
             "purge_retry_at": "REAL NOT NULL DEFAULT 0", "purge_attempts": "INTEGER NOT NULL DEFAULT 0",
             "purged_at": "REAL", "purge_reason": "TEXT",
-            "repair_size": "INTEGER", "repair_checksum": "TEXT"
+            "repair_size": "INTEGER", "repair_checksum": "TEXT",
+            "redaction_version": "INTEGER NOT NULL DEFAULT 0",
+            "redacted": "INTEGER NOT NULL DEFAULT 0"
         }.items():
             if name not in columns:
                 self.db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
@@ -108,7 +111,7 @@ class Store:
             return []
         marks = ",".join("?" for _ in eligible)
         return list(self.db.execute("SELECT * FROM jobs WHERE status='uploaded' AND archive_complete=1 "
-                                    "AND purge_state IN ('eligible','deleting') AND purge_retry_at<=? "
+                                    "AND redaction_version=1 AND redacted=0 AND purge_state IN ('eligible','deleting') AND purge_retry_at<=? "
                                     f"AND workflow_id IN ({marks}) ORDER BY started,id LIMIT ?",
                                     (now(), *eligible, limit)))
 
@@ -266,7 +269,7 @@ class N8n:
         endpoint = "/executions/" + quote(eid, safe="")
         with self.get(endpoint, params={"includeData": "true"}, stream=True) as response:
             written = 0
-            with file.open("wb") as out:
+            with os.fdopen(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
                 for chunk in response.iter_content(chunk_size=1024 * 1024):
                     written += len(chunk)
                     if written > remaining:
@@ -405,6 +408,10 @@ class Drive:
         if not actual or actual.get("trashed") or actual.get("md5Checksum") != row["checksum"]                 or int(actual.get("size") or -1) != row["size"] or parent not in actual.get("parents", [])                 or actual.get("appProperties", {}).get("executionId") != row["id"]                 or actual.get("appProperties", {}).get("archiveNamespace") != self.ns                 or actual.get("appProperties", {}).get("workflowId") != row["workflow_id"]:
             raise ValueError("Drive checksum, size, parent or identity mismatch; spool retained")
 
+        if dict(row).get("redacted", 0):
+            if actual.get("appProperties", {}).get("archiveRepresentation") != "credential-redacted-v1":
+                raise ValueError("Drive archive representation mismatch; spool retained")
+
     def upload(self, row):
         from googleapiclient.http import MediaFileUpload
         from googleapiclient.errors import HttpError
@@ -431,7 +438,7 @@ class Drive:
                     self.verify(existing, row, parent)
                     return fid
                 except ValueError:
-                    if not row["archive_complete"] or not row["repair_checksum"]:
+                    if row["redacted"] or not row["archive_complete"] or not row["repair_checksum"]:
                         raise
                     legacy = {**dict(row), "size": row["repair_size"], "checksum": row["repair_checksum"]}
                     self.verify(existing, legacy, parent)
@@ -456,6 +463,8 @@ class Drive:
                 "parents": [parent],
                 "appProperties": {"archiveNamespace": self.ns, "executionId": row["id"],
                                   "workflowId": row["workflow_id"]}}
+        if row["redacted"]:
+            body["appProperties"]["archiveRepresentation"] = "credential-redacted-v1"
         media = MediaFileUpload(row["path"], mimetype="application/json", chunksize=4 * 1024 * 1024, resumable=True)
         request = self.api.create(body=body, media_body=media, fields=DRIVE_FIELDS)
         try:
@@ -474,44 +483,92 @@ def safe_error(exc):
     status = getattr(getattr(exc, "resp", None), "status", None)
     if isinstance(exc, (NotReady, Unavailable,)):  # controlled messages
         return str(exc)
-    if isinstance(exc, RuntimeError) and str(exc).startswith(("n8n HTTP ", "Spool limit", "MAX_SCAN_PAGES", "Drive ", "Archive folder", "Multiple ")):
+    if isinstance(exc, RuntimeError) and (re.fullmatch(r"n8n HTTP [0-9]{3}", str(exc)) or str(exc) in {"Spool limit reached", "MAX_SCAN_PAGES reached; increase to cover all retained executions", "Drive unavailable", "Archive folder moved outside expected parent", "Archive folder is trashed or does not match expected key", "Multiple matching folders; manual resolution required", "Multiple files for execution; manual resolution required"}):
         return str(exc)
     return type(exc).__name__ + (f" HTTP {status}" if status else "")
+
+
+def scrub_spool(path, row, allowance):
+    """Prepare private spooled data for upload. Preserve exact bytes when clean.
+
+    A distinct filename durably distinguishes transformed bytes even after a
+    crash before the SQLite state commit. Never treat redacted bytes as original.
+    """
+    record, name, month = validate(path, row)
+    if path.name.endswith(".redacted.json"):
+        # The path is not a security assertion: re-scan at every upload.
+        is_redacted = True
+        destination = path
+    else:
+        is_redacted = False
+        destination = path.with_suffix(".redacted.json")
+    tmp = destination.with_suffix(".redaction.part")
+    tmp.unlink(missing_ok=True)
+    try:
+        changes = redact_file(path, tmp, allowance)
+        if changes and is_redacted:
+            # A previously sanitized spool file must not contain credentials.
+            raise RedactionError("previously redacted spool failed verification")
+        if changes:
+            # An explicitly requested repair can only replace the verified old
+            # placeholder with exact source bytes. Never overwrite historical
+            # Drive content with a transformed representation.
+            if row["repair_checksum"]:
+                raise RedactionError("redacted history repair requires separate review")
+            record, name, month = validate(tmp, row)
+            if destination.exists():
+                # Crash recovery: compare transformed bytes before trusting it.
+                if hashes(destination) != hashes(tmp):
+                    raise RedactionError("redacted spool conflict")
+            else:
+                tmp.replace(destination)
+            return destination, record, name, month, True
+        return path, record, name, month, is_redacted
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def download_jobs(source, store, spool, limit, max_bytes, allow, deny, newest_first=False):
     used = sum(p.stat().st_size for p in spool.glob("*.json"))
     done = 0
     for row in store.queue("pending", limit, allow, deny, newest_first):
-        # Derive a filesystem-safe unique path independent of provider identifiers.
         key = hashlib.sha256(row["id"].encode()).hexdigest()
         path = spool / (key + ".json")
+        redacted = spool / (key + ".redacted.json")
         tmp = spool / (key + ".part")
         try:
-            # Recover a complete spool file from a crash after atomic rename.
-            if not path.exists():
+            if not path.exists() and not redacted.exists():
                 source.download(row["id"], tmp, max_bytes - used)
-                record, name, month = validate(tmp, row)
-                size, checksum = hashes(tmp)
+                validate(tmp, row)
                 tmp.replace(path)
-                used += size
-            else:
-                record, name, month = validate(path, row)
-                size, checksum = hashes(path)
-            store.update(row["id"], status="downloaded", path=str(path), name=name, month=month,
+                used += path.stat().st_size
+            # If a crash left a redacted file and its raw source, re-scrub the
+            # latter and compare the two before replacing durable state.
+            raw = path if path.exists() else redacted
+            output, record, name, month, transformed = scrub_spool(raw, row, max_bytes - used)
+            size, checksum = hashes(output)
+            store.update(row["id"], status="downloaded", path=str(output), name=name, month=month,
                          size=size, checksum=checksum, attempts=0, retry_at=0, reason=None,
-                         archive_complete=int(record["complete_for_purge"]),
+                         archive_complete=int(record["complete_for_purge"] and not transformed),
                          source_stopped=record.get("stoppedAt"),
-                         source_json_size=int(record.get("jsonSizeBytes") or 0))
+                         source_json_size=int(record.get("jsonSizeBytes") or 0),
+                         redaction_version=REDACTION_VERSION, redacted=int(transformed))
+            # Commit durable identity before removing raw spool; n8n untouched.
+            if raw != output:
+                used += size - raw.stat().st_size
+                raw.unlink(missing_ok=True)
             done += 1
             if used >= max_bytes:
                 break
         except DeferredDownload as exc:
-            # Preserve the queue row and any legacy repair identity. No HTTP body request,
-            # upload or source deletion; do not retry indefinitely.
             store.update(row["id"], status="deferred", reason=str(exc), retry_at=0,
                          source_json_size=exc.size, archive_complete=0)
             LOG.warning("deferred execution=%s: %s size=%s", row["id"], str(exc), exc.size)
+        except RedactionError:
+            # Deliberately retain private local spool and n8n origin. Never
+            # write credential-bearing contents or exception values to logs.
+            store.update(row["id"], status="deferred", reason="REDACTION_UNSAFE", retry_at=0, archive_complete=0)
+            LOG.warning("deferred execution=%s: REDACTION_UNSAFE", row["id"])
         except Exception as exc:
             LOG.warning("download execution=%s: %s", row["id"], safe_error(exc))
             store.fail(row, safe_error(exc), isinstance(exc, Unavailable))
@@ -523,19 +580,33 @@ def download_jobs(source, store, spool, limit, max_bytes, allow, deny, newest_fi
     return done
 
 
-def upload_jobs(drive, store, limit, allow, deny, newest_first=False, after_upload=None):
+def upload_jobs(drive, store, limit, allow, deny, newest_first=False, after_upload=None, max_bytes=20*1024**3):
     done = 0
     for row in store.queue("downloaded", limit, allow, deny, newest_first):
         try:
             path = Path(row["path"])
             if not path.exists() or hashes(path) != (row["size"], row["checksum"]):
                 raise ValueError("Spool missing or corrupted")
-            record, _, _ = validate(path, row)
-            if row["repair_checksum"] and not record["complete_for_purge"]:
-                raise NotReady("Repair still lacks complete execution data")
-            # Migrate only spool files actually validated under the new contract, never historical uploaded placeholders.
-            store.update(row["id"], archive_complete=int(record["complete_for_purge"]),
-                         source_stopped=record.get("stoppedAt"), source_json_size=int(record.get("jsonSizeBytes") or 0))
+            # Old versions may have queued raw spool files. Every upload,
+            # including retry, is filtered before any outbound Drive request.
+            used = sum(p.stat().st_size for p in path.parent.glob("*.json"))
+            output, record, name, month, transformed = scrub_spool(path, row, max_bytes - used)
+            if row["redacted"] and not transformed:
+                raise RedactionError("redacted spool lost representation")
+            if row["repair_checksum"] and (transformed or not record["complete_for_purge"]):
+                raise RedactionError("repair is not an exact complete archive")
+            size, checksum = hashes(output)
+            store.update(row["id"], path=str(output), name=name, month=month, size=size, checksum=checksum,
+                         archive_complete=int(record["complete_for_purge"] and not transformed),
+                         source_stopped=record.get("stoppedAt"), source_json_size=int(record.get("jsonSizeBytes") or 0),
+                         redaction_version=REDACTION_VERSION, redacted=int(transformed))
+            if path != output:
+                path.unlink(missing_ok=True)
+                path = output
+            # Clean raw duplicate left by crash after SQLite commit.
+            if transformed:
+                old = path.with_name(path.name.removesuffix(".redacted.json") + ".json")
+                old.unlink(missing_ok=True)
             row = store.db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
             fid = drive.upload(row)
             # Update durable state before removing the recoverable spool copy.
@@ -550,6 +621,9 @@ def upload_jobs(drive, store, limit, allow, deny, newest_first=False, after_uplo
                     after_upload(row["id"])
                 except Exception as exc:
                     LOG.warning("post-upload cleanup deferred execution=%s: %s", row["id"], safe_error(exc))
+        except RedactionError:
+            store.update(row["id"], status="deferred", reason="REDACTION_UNSAFE", retry_at=0, archive_complete=0)
+            LOG.warning("deferred execution=%s: REDACTION_UNSAFE", row["id"])
         except Exception as exc:
             LOG.warning("upload execution=%s: %s", row["id"], safe_error(exc))
             if isinstance(exc, NotReady):
@@ -567,7 +641,7 @@ def purge_jobs(source, delete_source, drive, store, limit, allow, deny, only_id=
         rows = store.queue_purge(limit, allow, deny)
     else:
         row = store.db.execute("SELECT * FROM jobs WHERE id=?", (only_id,)).fetchone()
-        rows = [row] if row and row["workflow_id"] in allow - deny and row["status"]=="uploaded" and row["archive_complete"] and row["purge_state"] in ("eligible","deleting") and row["purge_retry_at"]<=now() else []
+        rows = [row] if row and row["workflow_id"] in allow - deny and row["status"]=="uploaded" and row["archive_complete"] and row["redaction_version"]==REDACTION_VERSION and not row["redacted"] and row["purge_state"] in ("eligible","deleting") and row["purge_retry_at"]<=now() else []
     for row in rows:
         eid = row["id"]
         try:
@@ -635,7 +709,7 @@ def main():
     state = Path(os.environ.get("STATE_DIR", "/state"))
     state.mkdir(parents=True, exist_ok=True)
     spool = state / "spool"
-    spool.mkdir(exist_ok=True)
+    spool.mkdir(exist_ok=True, mode=0o700)
     store = Store(state / "archive.sqlite3")
     if args.status:
         print(json.dumps(store.counts(), sort_keys=True))
@@ -725,7 +799,7 @@ def main():
             callback = None
             if delete_source is not None:
                 callback = lambda eid: purge_jobs(source, delete_source, drive, store, 1, allow, deny, only_id=eid)
-            uploads = upload_jobs(drive, store, batch, allow, deny, newest_first=bool(manual), after_upload=callback)
+            uploads = upload_jobs(drive, store, batch, allow, deny, newest_first=bool(manual), after_upload=callback, max_bytes=max_bytes)
             if delete_source is not None:
                 purged = purge_jobs(source, delete_source, drive, store, batch, allow, deny)
                 LOG.info("Verified source cleanup retries deleted=%s", purged)
